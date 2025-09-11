@@ -6,6 +6,13 @@
 (define-constant ERR-NO-PROFITS (err u6))
 (define-constant ERR-INVALID-PERIOD (err u7))
 
+(define-constant ERR-MILESTONE-ALREADY-SET (err u8))
+(define-constant ERR-MILESTONE-NOT-REACHED (err u9))
+(define-constant ERR-MILESTONE-ALREADY-CLAIMED (err u10))
+
+(define-data-var next-milestone-id uint u1)
+(define-data-var milestone-reward-pool uint u0)
+
 (define-data-var contract-owner principal tx-sender)
 (define-data-var total-shares uint u0)
 (define-data-var total-energy-generated uint u0)
@@ -189,3 +196,83 @@
   })
 
 (map-set authorized-reporters (var-get contract-owner) true)
+
+
+
+(define-map energy-milestones 
+  uint 
+  {
+    energy-threshold: uint,
+    reward-amount: uint,
+    created-at: uint,
+    achieved: bool,
+    achievement-block: uint
+  })
+
+(define-map milestone-user-claims {milestone-id: uint, user: principal} bool)
+
+(define-read-only (get-milestone-details (milestone-id uint))
+  (map-get? energy-milestones milestone-id))
+
+(define-read-only (get-active-milestones)
+  (let ((current-energy (var-get total-energy-generated)))
+    (filter check-milestone-active (list u1 u2 u3 u4 u5))))
+
+(define-read-only (check-milestone-active (milestone-id uint))
+  (match (map-get? energy-milestones milestone-id)
+    milestone (and 
+      (not (get achieved milestone))
+      (>= (var-get total-energy-generated) (get energy-threshold milestone)))
+    false))
+
+(define-read-only (calculate-milestone-reward (user principal) (milestone-id uint))
+  (let ((user-share-count (get-user-shares user))
+        (total-shares-count (var-get total-shares)))
+    (match (map-get? energy-milestones milestone-id)
+      milestone (if (and (get achieved milestone) (> total-shares-count u0))
+        (some (/ (* user-share-count (get reward-amount milestone)) total-shares-count))
+        none)
+      none)))
+
+(define-public (create-milestone (energy-threshold uint) (reward-amount uint))
+  (let ((milestone-id (var-get next-milestone-id)))
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (> energy-threshold (var-get total-energy-generated)) ERR-INVALID-AMOUNT)
+    (asserts! (> reward-amount u0) ERR-INVALID-AMOUNT)
+    (map-set energy-milestones milestone-id {
+      energy-threshold: energy-threshold,
+      reward-amount: reward-amount,
+      created-at: stacks-block-height,
+      achieved: false,
+      achievement-block: u0
+    })
+    (var-set next-milestone-id (+ milestone-id u1))
+    (var-set milestone-reward-pool (+ (var-get milestone-reward-pool) reward-amount))
+    (ok milestone-id)))
+
+(define-public (achieve-milestone (milestone-id uint))
+  (let ((current-energy (var-get total-energy-generated)))
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (match (map-get? energy-milestones milestone-id)
+      milestone (begin
+        (asserts! (not (get achieved milestone)) ERR-MILESTONE-ALREADY-CLAIMED)
+        (asserts! (>= current-energy (get energy-threshold milestone)) ERR-MILESTONE-NOT-REACHED)
+        (map-set energy-milestones milestone-id (merge milestone {
+          achieved: true,
+          achievement-block: stacks-block-height
+        }))
+        (ok true))
+      ERR-INVALID-PERIOD)))
+
+(define-public (claim-milestone-reward (milestone-id uint))
+  (let ((user tx-sender)
+        (claim-key {milestone-id: milestone-id, user: user}))
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (asserts! (not (default-to false (map-get? milestone-user-claims claim-key))) ERR-MILESTONE-ALREADY-CLAIMED)
+    (match (calculate-milestone-reward user milestone-id)
+      reward-amount (begin
+        (asserts! (> reward-amount u0) ERR-NO-PROFITS)
+        (map-set milestone-user-claims claim-key true)
+        (try! (as-contract (stx-transfer? reward-amount tx-sender user)))
+        (ok reward-amount))
+      ERR-NO-PROFITS)))
