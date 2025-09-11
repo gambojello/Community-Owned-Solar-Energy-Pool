@@ -1,0 +1,278 @@
+(define-constant ERR-NOT-AUTHORIZED (err u1))
+(define-constant ERR-INVALID-AMOUNT (err u2))
+(define-constant ERR-INSUFFICIENT-SHARES (err u3))
+(define-constant ERR-POOL-NOT-ACTIVE (err u4))
+(define-constant ERR-ALREADY-CLAIMED (err u5))
+(define-constant ERR-NO-PROFITS (err u6))
+(define-constant ERR-INVALID-PERIOD (err u7))
+
+(define-constant ERR-MILESTONE-ALREADY-SET (err u8))
+(define-constant ERR-MILESTONE-NOT-REACHED (err u9))
+(define-constant ERR-MILESTONE-ALREADY-CLAIMED (err u10))
+
+(define-data-var next-milestone-id uint u1)
+(define-data-var milestone-reward-pool uint u0)
+
+(define-data-var contract-owner principal tx-sender)
+(define-data-var total-shares uint u0)
+(define-data-var total-energy-generated uint u0)
+(define-data-var total-profits uint u0)
+(define-data-var current-profit-period uint u1)
+(define-data-var pool-active bool true)
+(define-data-var min-share-purchase uint u100)
+
+(define-map user-shares principal uint)
+(define-map energy-reports uint {reporter: principal, amount: uint, timestamp: uint})
+(define-map profit-distributions uint {total-amount: uint, per-share: uint, distributed: bool})
+(define-map user-claims {user: principal, period: uint} bool)
+(define-map authorized-reporters principal bool)
+
+(define-read-only (get-contract-owner)
+  (var-get contract-owner))
+
+(define-read-only (get-user-shares (user principal))
+  (default-to u0 (map-get? user-shares user)))
+
+(define-read-only (get-total-shares)
+  (var-get total-shares))
+
+(define-read-only (get-total-energy)
+  (var-get total-energy-generated))
+
+(define-read-only (get-total-profits)
+  (var-get total-profits))
+
+(define-read-only (get-current-period)
+  (var-get current-profit-period))
+
+(define-read-only (is-pool-active)
+  (var-get pool-active))
+
+(define-read-only (is-authorized-reporter (reporter principal))
+  (default-to false (map-get? authorized-reporters reporter)))
+
+(define-read-only (get-energy-report (report-id uint))
+  (map-get? energy-reports report-id))
+
+(define-read-only (get-profit-distribution (period uint))
+  (map-get? profit-distributions period))
+
+(define-read-only (has-claimed-profits (user principal) (period uint))
+  (default-to false (map-get? user-claims {user: user, period: period})))
+
+(define-read-only (calculate-user-profits (user principal) (period uint))
+  (let ((user-share-count (get-user-shares user))
+        (distribution (map-get? profit-distributions period)))
+    (match distribution
+      dist-data (if (get distributed dist-data)
+                  (some (* user-share-count (get per-share dist-data)))
+                  none)
+      none)))
+
+(define-public (purchase-shares (amount uint))
+  (let ((current-shares (get-user-shares tx-sender))
+        (purchase-cost (* amount u1000000)))
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (asserts! (>= amount (var-get min-share-purchase)) ERR-INVALID-AMOUNT)
+    (try! (stx-transfer? purchase-cost tx-sender (var-get contract-owner)))
+    (map-set user-shares tx-sender (+ current-shares amount))
+    (var-set total-shares (+ (var-get total-shares) amount))
+    (ok amount)))
+
+(define-public (transfer-shares (amount uint) (recipient principal))
+  (let ((current-shares (get-user-shares tx-sender))
+        (recipient-shares (get-user-shares recipient)))
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (asserts! (>= current-shares amount) ERR-INSUFFICIENT-SHARES)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (map-set user-shares tx-sender (- current-shares amount))
+    (map-set user-shares recipient (+ recipient-shares amount))
+    (ok amount)))
+
+(define-public (report-energy-generation (amount uint))
+  (let ((report-id (+ (var-get total-energy-generated) u1))
+        (current-block stacks-block-height))
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (asserts! (is-authorized-reporter tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (map-set energy-reports report-id {
+      reporter: tx-sender,
+      amount: amount,
+      timestamp: current-block
+    })
+    (var-set total-energy-generated (+ (var-get total-energy-generated) amount))
+    (ok report-id)))
+
+(define-public (distribute-profits (total-amount uint))
+  (let ((current-period (var-get current-profit-period))
+        (total-share-count (var-get total-shares))
+        (per-share-amount (/ total-amount total-share-count)))
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (asserts! (> total-amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (> total-share-count u0) ERR-INVALID-AMOUNT)
+    (map-set profit-distributions current-period {
+      total-amount: total-amount,
+      per-share: per-share-amount,
+      distributed: true
+    })
+    (var-set total-profits (+ (var-get total-profits) total-amount))
+    (var-set current-profit-period (+ current-period u1))
+    (ok current-period)))
+
+(define-public (claim-profits (period uint))
+  (let ((user-share-count (get-user-shares tx-sender))
+        (distribution (map-get? profit-distributions period))
+        (claim-key {user: tx-sender, period: period}))
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (asserts! (> user-share-count u0) ERR-INSUFFICIENT-SHARES)
+    (asserts! (not (has-claimed-profits tx-sender period)) ERR-ALREADY-CLAIMED)
+    (match distribution
+      dist-data (begin
+        (asserts! (get distributed dist-data) ERR-NO-PROFITS)
+        (let ((profit-amount (* user-share-count (get per-share dist-data))))
+          (asserts! (> profit-amount u0) ERR-NO-PROFITS)
+          (map-set user-claims claim-key true)
+          (try! (as-contract (stx-transfer? profit-amount tx-sender tx-sender)))
+          (ok profit-amount)))
+      ERR-INVALID-PERIOD)))
+
+(define-public (add-authorized-reporter (reporter principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (map-set authorized-reporters reporter true)
+    (ok true)))
+
+(define-public (remove-authorized-reporter (reporter principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (map-delete authorized-reporters reporter)
+    (ok true)))
+
+(define-public (set-pool-status (active bool))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (var-set pool-active active)
+    (ok active)))
+
+(define-public (set-min-share-purchase (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (var-set min-share-purchase amount)
+    (ok amount)))
+
+(define-public (transfer-ownership (new-owner principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (var-set contract-owner new-owner)
+    (ok new-owner)))
+
+(define-public (emergency-withdraw)
+  (let ((contract-balance (stx-get-balance (as-contract tx-sender))))
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (not (var-get pool-active)) ERR-POOL-NOT-ACTIVE)
+    (try! (as-contract (stx-transfer? contract-balance tx-sender (var-get contract-owner))))
+    (ok contract-balance)))
+
+(define-read-only (get-contract-balance)
+  (stx-get-balance (as-contract tx-sender)))
+
+(define-read-only (get-user-profit-share (user principal))
+  (let ((user-share-count (get-user-shares user))
+        (total-share-count (var-get total-shares)))
+    (if (> total-share-count u0)
+      (/ (* user-share-count u100) total-share-count)
+      u0)))
+
+(define-read-only (get-pool-stats)
+  {
+    total-shares: (var-get total-shares),
+    total-energy: (var-get total-energy-generated),
+    total-profits: (var-get total-profits),
+    current-period: (var-get current-profit-period),
+    pool-active: (var-get pool-active),
+    contract-balance: (stx-get-balance (as-contract tx-sender))
+  })
+
+(map-set authorized-reporters (var-get contract-owner) true)
+
+
+
+(define-map energy-milestones 
+  uint 
+  {
+    energy-threshold: uint,
+    reward-amount: uint,
+    created-at: uint,
+    achieved: bool,
+    achievement-block: uint
+  })
+
+(define-map milestone-user-claims {milestone-id: uint, user: principal} bool)
+
+(define-read-only (get-milestone-details (milestone-id uint))
+  (map-get? energy-milestones milestone-id))
+
+(define-read-only (get-active-milestones)
+  (let ((current-energy (var-get total-energy-generated)))
+    (filter check-milestone-active (list u1 u2 u3 u4 u5))))
+
+(define-read-only (check-milestone-active (milestone-id uint))
+  (match (map-get? energy-milestones milestone-id)
+    milestone (and 
+      (not (get achieved milestone))
+      (>= (var-get total-energy-generated) (get energy-threshold milestone)))
+    false))
+
+(define-read-only (calculate-milestone-reward (user principal) (milestone-id uint))
+  (let ((user-share-count (get-user-shares user))
+        (total-shares-count (var-get total-shares)))
+    (match (map-get? energy-milestones milestone-id)
+      milestone (if (and (get achieved milestone) (> total-shares-count u0))
+        (some (/ (* user-share-count (get reward-amount milestone)) total-shares-count))
+        none)
+      none)))
+
+(define-public (create-milestone (energy-threshold uint) (reward-amount uint))
+  (let ((milestone-id (var-get next-milestone-id)))
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (> energy-threshold (var-get total-energy-generated)) ERR-INVALID-AMOUNT)
+    (asserts! (> reward-amount u0) ERR-INVALID-AMOUNT)
+    (map-set energy-milestones milestone-id {
+      energy-threshold: energy-threshold,
+      reward-amount: reward-amount,
+      created-at: stacks-block-height,
+      achieved: false,
+      achievement-block: u0
+    })
+    (var-set next-milestone-id (+ milestone-id u1))
+    (var-set milestone-reward-pool (+ (var-get milestone-reward-pool) reward-amount))
+    (ok milestone-id)))
+
+(define-public (achieve-milestone (milestone-id uint))
+  (let ((current-energy (var-get total-energy-generated)))
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (match (map-get? energy-milestones milestone-id)
+      milestone (begin
+        (asserts! (not (get achieved milestone)) ERR-MILESTONE-ALREADY-CLAIMED)
+        (asserts! (>= current-energy (get energy-threshold milestone)) ERR-MILESTONE-NOT-REACHED)
+        (map-set energy-milestones milestone-id (merge milestone {
+          achieved: true,
+          achievement-block: stacks-block-height
+        }))
+        (ok true))
+      ERR-INVALID-PERIOD)))
+
+(define-public (claim-milestone-reward (milestone-id uint))
+  (let ((user tx-sender)
+        (claim-key {milestone-id: milestone-id, user: user}))
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (asserts! (not (default-to false (map-get? milestone-user-claims claim-key))) ERR-MILESTONE-ALREADY-CLAIMED)
+    (match (calculate-milestone-reward user milestone-id)
+      reward-amount (begin
+        (asserts! (> reward-amount u0) ERR-NO-PROFITS)
+        (map-set milestone-user-claims claim-key true)
+        (try! (as-contract (stx-transfer? reward-amount tx-sender user)))
+        (ok reward-amount))
+      ERR-NO-PROFITS)))
