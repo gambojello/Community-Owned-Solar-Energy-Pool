@@ -10,6 +10,11 @@
 (define-constant ERR-MILESTONE-NOT-REACHED (err u9))
 (define-constant ERR-MILESTONE-ALREADY-CLAIMED (err u10))
 
+(define-constant ERR-SHARES-LOCKED (err u11))
+(define-constant ERR-LOCK-PERIOD-NOT-ENDED (err u12))
+(define-constant ERR-NO-LOCKED-SHARES (err u13))
+(define-constant ERR-INVALID-LOCK-DURATION (err u14))
+
 (define-data-var next-milestone-id uint u1)
 (define-data-var milestone-reward-pool uint u0)
 
@@ -276,3 +281,77 @@
         (try! (as-contract (stx-transfer? reward-amount tx-sender user)))
         (ok reward-amount))
       ERR-NO-PROFITS)))
+
+(define-map share-locks 
+  principal 
+  {
+    locked-amount: uint,
+    unlock-block: uint,
+    lock-duration: uint
+  })
+
+(define-read-only (get-lock-info (user principal))
+  (map-get? share-locks user))
+
+(define-read-only (get-lock-bonus-multiplier (lock-duration uint))
+  (if (>= lock-duration u520)
+    u200
+    (if (>= lock-duration u260)
+      u150
+      (if (>= lock-duration u52)
+        u120
+        u100))))
+
+(define-read-only (calculate-locked-share-bonus (user principal))
+  (match (map-get? share-locks user)
+    lock-info (let ((multiplier (get-lock-bonus-multiplier (get lock-duration lock-info))))
+      (some (- multiplier u100)))
+    none))
+
+(define-public (lock-shares (amount uint) (duration uint))
+  (let ((current-shares (get-user-shares tx-sender))
+        (existing-lock (map-get? share-locks tx-sender))
+        (unlock-height (+ stacks-block-height duration)))
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (asserts! (>= current-shares amount) ERR-INSUFFICIENT-SHARES)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (or (>= duration u52) (>= duration u260) (>= duration u520)) ERR-INVALID-LOCK-DURATION)
+    (asserts! (is-none existing-lock) ERR-SHARES-LOCKED)
+    (map-set share-locks tx-sender {
+      locked-amount: amount,
+      unlock-block: unlock-height,
+      lock-duration: duration
+    })
+    (ok {locked: amount, until: unlock-height})))
+
+(define-public (unlock-shares)
+  (let ((lock-info (map-get? share-locks tx-sender)))
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (match lock-info
+      lock-data (begin
+        (asserts! (>= stacks-block-height (get unlock-block lock-data)) ERR-LOCK-PERIOD-NOT-ENDED)
+        (map-delete share-locks tx-sender)
+        (ok (get locked-amount lock-data)))
+      ERR-NO-LOCKED-SHARES)))
+
+(define-public (claim-profits-with-lock-bonus (period uint))
+  (let ((user-share-count (get-user-shares tx-sender))
+        (distribution (map-get? profit-distributions period))
+        (claim-key {user: tx-sender, period: period})
+        (lock-info (map-get? share-locks tx-sender)))
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (asserts! (> user-share-count u0) ERR-INSUFFICIENT-SHARES)
+    (asserts! (not (has-claimed-profits tx-sender period)) ERR-ALREADY-CLAIMED)
+    (match distribution
+      dist-data (begin
+        (asserts! (get distributed dist-data) ERR-NO-PROFITS)
+        (let ((base-profit (* user-share-count (get per-share dist-data)))
+              (bonus-multiplier (match lock-info
+                lock-data (get-lock-bonus-multiplier (get lock-duration lock-data))
+                u100))
+              (total-profit (/ (* base-profit bonus-multiplier) u100)))
+          (asserts! (> total-profit u0) ERR-NO-PROFITS)
+          (map-set user-claims claim-key true)
+          (try! (as-contract (stx-transfer? total-profit tx-sender tx-sender)))
+          (ok total-profit)))
+      ERR-INVALID-PERIOD)))
