@@ -15,6 +15,15 @@
 (define-constant ERR-NO-LOCKED-SHARES (err u13))
 (define-constant ERR-INVALID-LOCK-DURATION (err u14))
 
+(define-constant ERR-BUYBACK-NOT-ACTIVE (err u15))
+(define-constant ERR-BUYBACK-ACTIVE (err u16))
+(define-constant ERR-BUYBACK-LIMIT-EXCEEDED (err u17))
+
+(define-data-var buyback-active bool false)
+(define-data-var buyback-premium-rate uint u100)
+(define-data-var buyback-max-per-user uint u0)
+(define-data-var buyback-period-id uint u1)
+
 (define-data-var next-milestone-id uint u1)
 (define-data-var milestone-reward-pool uint u0)
 
@@ -355,3 +364,57 @@
           (try! (as-contract (stx-transfer? total-profit tx-sender tx-sender)))
           (ok total-profit)))
       ERR-INVALID-PERIOD)))
+
+
+(define-map buyback-user-sold {user: principal, period: uint} uint)
+
+(define-read-only (get-buyback-status)
+  {
+    active: (var-get buyback-active),
+    premium-rate: (var-get buyback-premium-rate),
+    max-per-user: (var-get buyback-max-per-user),
+    period-id: (var-get buyback-period-id)
+  })
+
+(define-read-only (get-user-buyback-sold (user principal))
+  (default-to u0 (map-get? buyback-user-sold {user: user, period: (var-get buyback-period-id)})))
+
+(define-read-only (calculate-buyback-price (amount uint))
+  (let ((base-price (* amount u1000000)))
+    (/ (* base-price (var-get buyback-premium-rate)) u100)))
+
+(define-public (start-buyback (premium-rate uint) (max-per-user uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (not (var-get buyback-active)) ERR-BUYBACK-ACTIVE)
+    (asserts! (>= premium-rate u100) ERR-INVALID-AMOUNT)
+    (asserts! (> max-per-user u0) ERR-INVALID-AMOUNT)
+    (var-set buyback-active true)
+    (var-set buyback-premium-rate premium-rate)
+    (var-set buyback-max-per-user max-per-user)
+    (ok {period: (var-get buyback-period-id), rate: premium-rate})))
+
+(define-public (sell-shares-to-pool (amount uint))
+  (let ((current-shares (get-user-shares tx-sender))
+        (already-sold (get-user-buyback-sold tx-sender))
+        (buyback-price (calculate-buyback-price amount))
+        (contract-principal (as-contract tx-sender)))
+    (asserts! (var-get buyback-active) ERR-BUYBACK-NOT-ACTIVE)
+    (asserts! (var-get pool-active) ERR-POOL-NOT-ACTIVE)
+    (asserts! (>= current-shares amount) ERR-INSUFFICIENT-SHARES)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (<= (+ already-sold amount) (var-get buyback-max-per-user)) ERR-BUYBACK-LIMIT-EXCEEDED)
+    (asserts! (>= (stx-get-balance contract-principal) buyback-price) ERR-INVALID-AMOUNT)
+    (map-set user-shares tx-sender (- current-shares amount))
+    (var-set total-shares (- (var-get total-shares) amount))
+    (map-set buyback-user-sold {user: tx-sender, period: (var-get buyback-period-id)} (+ already-sold amount))
+    (try! (as-contract (stx-transfer? buyback-price tx-sender tx-sender)))
+    (ok {amount: amount, price: buyback-price})))
+
+(define-public (end-buyback)
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (var-get buyback-active) ERR-BUYBACK-NOT-ACTIVE)
+    (var-set buyback-active false)
+    (var-set buyback-period-id (+ (var-get buyback-period-id) u1))
+    (ok (var-get buyback-period-id))))
